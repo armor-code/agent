@@ -1,6 +1,6 @@
-"""L1 unit tests for the connect-error retry in worker.py (ENG-151792).
+"""L1 unit tests for the DNS retry in worker.py (ENG-151792).
 
-Run: pytest web-agent/tests/test_connect_retry.py
+Run: pytest web-agent/tests/test_dns_retry.py
 Needs: requests, urllib3>=2.8, gevent, pytest.
 The exceptions are real: they come from requests and urllib3, not from hand-made fakes.
 """
@@ -20,7 +20,7 @@ import pytest  # noqa: E402
 import requests  # noqa: E402
 import urllib3  # noqa: E402
 
-worker.logger = logging.getLogger("test_connect_retry")
+worker.logger = logging.getLogger("test_dns_retry")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -57,9 +57,9 @@ def _capture(call) -> requests.exceptions.RequestException:
     return caught.value
 
 
-def _dns_error(monkeypatch) -> requests.exceptions.RequestException:
+def _dns_error(monkeypatch, code=socket.EAI_NONAME) -> requests.exceptions.RequestException:
     def fail(*args, **kwargs):
-        raise socket.gaierror(socket.EAI_NONAME, "Name does not resolve")
+        raise socket.gaierror(code, "Name does not resolve")
 
     monkeypatch.setattr(socket, "getaddrinfo", fail)
     return _capture(lambda: requests.get("http://rapid7.test:8080/", timeout=(2, 2)))
@@ -80,49 +80,52 @@ def _connect_timeout_error(monkeypatch) -> requests.exceptions.RequestException:
     return _capture(lambda: requests.get("http://127.0.0.1:1/", timeout=(2, 2)))
 
 
-# T1: errors that happen before any byte reaches the target are connect errors.
-def test_t1_dns_error_is_connect_error(monkeypatch):
-    exc = _dns_error(monkeypatch)
+# T1: a failed host name lookup is a DNS error. Every gaierror code arrives as NameResolutionError.
+@pytest.mark.parametrize("code", [socket.EAI_NONAME, socket.EAI_AGAIN, socket.EAI_FAIL])
+def test_t1_dns_error_is_dns_error(monkeypatch, code):
+    exc = _dns_error(monkeypatch, code)
     assert isinstance(exc.args[0].reason, urllib3.exceptions.NameResolutionError)
-    assert worker._is_connect_error(exc)
+    assert worker._is_dns_error(exc)
 
 
-def test_t1_refused_is_connect_error():
-    assert worker._is_connect_error(_refused_error())
+# T2: every other error is not a DNS error. This includes refused connections and connect timeouts.
+def test_t2_refused_is_not_dns_error():
+    exc = _refused_error()
+    assert isinstance(exc.args[0].reason, urllib3.exceptions.NewConnectionError)
+    assert not worker._is_dns_error(exc)
 
 
-def test_t1_connect_timeout_is_connect_error(monkeypatch):
+def test_t2_connect_timeout_is_not_dns_error(monkeypatch):
     exc = _connect_timeout_error(monkeypatch)
     assert isinstance(exc, requests.exceptions.ConnectTimeout)
-    assert worker._is_connect_error(exc)
+    assert not worker._is_dns_error(exc)
 
 
-# T2: errors that can happen after the target got the request are not connect errors.
-def test_t2_read_timeout_is_not_connect_error(target):
+def test_t2_read_timeout_is_not_dns_error(target):
     exc = _capture(lambda: requests.get(f"{target}/slow", timeout=(2, 0.3)))
     assert isinstance(exc, requests.exceptions.ReadTimeout)
-    assert not worker._is_connect_error(exc)
+    assert not worker._is_dns_error(exc)
 
 
-def test_t2_connection_aborted_is_not_connect_error(target):
+def test_t2_connection_aborted_is_not_dns_error(target):
     exc = _capture(lambda: requests.get(f"{target}/abort", timeout=(2, 2)))
-    assert not worker._is_connect_error(exc)
+    assert not worker._is_dns_error(exc)
 
 
-def test_t2_chunked_encoding_error_is_not_connect_error():
-    assert not worker._is_connect_error(requests.exceptions.ChunkedEncodingError("bad chunk"))
+def test_t2_chunked_encoding_error_is_not_dns_error():
+    assert not worker._is_dns_error(requests.exceptions.ChunkedEncodingError("bad chunk"))
 
 
-def test_t2_ssl_error_is_not_connect_error(target):
+def test_t2_ssl_error_is_not_dns_error(target):
     exc = _capture(lambda: requests.get(target.replace("http", "https"), timeout=(2, 2)))
     assert isinstance(exc, requests.exceptions.SSLError)
-    assert not worker._is_connect_error(exc)
+    assert not worker._is_dns_error(exc)
 
 
-def test_t2_proxy_error_is_not_connect_error():
+def test_t2_proxy_error_is_not_dns_error():
     exc = _capture(lambda: requests.get("http://rapid7.test/", timeout=(2, 2), proxies={"http": "http://127.0.0.1:1"}))
     assert isinstance(exc, requests.exceptions.ProxyError)
-    assert not worker._is_connect_error(exc)
+    assert not worker._is_dns_error(exc)
 
 
 # Retry loop. requests.request is replaced by a fake that fails a set number of times.
@@ -149,7 +152,7 @@ def sleeps(monkeypatch):
 def _run(monkeypatch, fake, expiry_in_seconds=300):
     monkeypatch.setattr(worker.requests, "request", fake)
     expiry_ms = (time.time() + expiry_in_seconds) * 1000
-    return worker._request_with_connect_retry("task-1", expiry_ms, "GET", "http://rapid7.test/ok", timeout=(15, 10))
+    return worker._request_with_dns_retry("task-1", expiry_ms, "GET", "http://rapid7.test/ok", timeout=(15, 10))
 
 
 # T3: one DNS failure, then success after a 2 s wait.
@@ -196,6 +199,27 @@ def test_t6_read_timeout_is_not_retried(monkeypatch, sleeps):
     assert sleeps == []
 
 
+# T6b: a refused connection and a connect timeout are not retried.
+def test_t6b_refused_is_not_retried(monkeypatch, sleeps):
+    error = _refused_error()
+    fake = _FakeRequest([error])
+    with pytest.raises(requests.exceptions.ConnectionError) as caught:
+        _run(monkeypatch, fake)
+    assert caught.value is error
+    assert fake.calls == 1
+    assert sleeps == []
+
+
+def test_t6b_connect_timeout_is_not_retried(monkeypatch, sleeps):
+    error = _connect_timeout_error(monkeypatch)
+    fake = _FakeRequest([error])
+    with pytest.raises(requests.exceptions.ConnectTimeout) as caught:
+        _run(monkeypatch, fake)
+    assert caught.value is error
+    assert fake.calls == 1
+    assert sleeps == []
+
+
 # T7: an HTTP error status is a response, not an exception. It is returned at once.
 def test_t7_http_503_passes_through(monkeypatch, sleeps):
     fake = _FakeRequest([], result="response-503")
@@ -230,7 +254,7 @@ def test_t8b_expiry_guard_stops_retry_when_time_runs_out(monkeypatch):
     monkeypatch.setattr(worker.gevent, "sleep", fake_sleep)
     monkeypatch.setattr(worker.requests, "request", fake)
     with pytest.raises(requests.exceptions.ConnectionError) as caught:
-        worker._request_with_connect_retry("task-1", (start + 7) * 1000, "GET", "http://rapid7.test/ok")
+        worker._request_with_dns_retry("task-1", (start + 7) * 1000, "GET", "http://rapid7.test/ok")
     assert caught.value is errors[2]
     assert fake.calls == 3
     assert waits == [2, 2]

@@ -436,30 +436,28 @@ def check_for_logs_fetch(url, task, temp_output_file_zip):
     return False
 
 
-# Retry delays (seconds) for the target call when it fails before any byte reaches the target: 5 retries, fixed 2 s wait.
-_CONNECT_RETRY_DELAYS_SECONDS = (2,) * 5
+# Retry delays (seconds) for the target call when the host name lookup fails: 5 retries, fixed 2 s wait.
+_DNS_RETRY_DELAYS_SECONDS = (2,) * 5
 
 
-def _is_connect_error(exc: requests.exceptions.RequestException) -> bool:
-    """True when the request failed before any byte reached the target (DNS, refused or unreachable, connect timeout)."""
-    if isinstance(exc, requests.exceptions.ConnectTimeout):
-        return True
+def _is_dns_error(exc: requests.exceptions.RequestException) -> bool:
+    """True when the host name lookup failed (DNS). No byte reached the target."""
     reason = getattr(exc.args[0], "reason", None) if exc.args else None
-    # urllib3 2.x: NameResolutionError is a subclass of NewConnectionError, so one check covers DNS and refused.
-    return isinstance(reason, urllib3.exceptions.NewConnectionError)
+    # urllib3 2.x: NameResolutionError is a subclass of NewConnectionError, so use the narrow class to skip refused connections.
+    return isinstance(reason, urllib3.exceptions.NameResolutionError)
 
 
-def _request_with_connect_retry(task_id: str, expiry_ms: int, method: str, url: str, **kwargs) -> requests.Response:
-    # shortcut: the read timeout in kwargs is not reduced after a retry. Fast failures (DNS) add at most 10s past the old end time;
-    # repeated 15s connect timeouts can add up to about T-1s (T = task timeout, 60s default). Upgrade: pass the remaining time as the read timeout.
-    for delay in (*_CONNECT_RETRY_DELAYS_SECONDS, None):
+def _request_with_dns_retry(task_id: str, expiry_ms: int, method: str, url: str, **kwargs) -> requests.Response:
+    # shortcut: the read timeout in kwargs is not reduced after a retry. The task can end later than before by the sleeps (10s)
+    # plus the time of the failed lookups (not measured). Upgrade: pass the remaining time as the read timeout.
+    for delay in (*_DNS_RETRY_DELAYS_SECONDS, None):
         try:
             return requests.request(method, url, **kwargs)
         except requests.exceptions.RequestException as exc:
             seconds_left = expiry_ms / 1000 - time.time()
-            if delay is None or not _is_connect_error(exc) or seconds_left <= delay + 1:
+            if delay is None or not _is_dns_error(exc) or seconds_left <= delay + 1:
                 raise
-            logger.warning("Connect error for task %s, retry in %ss: %s", task_id, delay, exc)
+            logger.warning("DNS error for task %s, retry in %ss: %s", task_id, delay, exc)
             gevent.sleep(delay)
 
 
@@ -516,9 +514,9 @@ def process_task(task: Dict[str, Any]) -> Dict[str, Any]:
 
 
         http_start_time = time.time()
-        response: requests.Response = _request_with_connect_retry(taskId, expiryTime, method, url, headers=headers, data=encoded_input_data, stream=True,
-                                                                  timeout=(config_dict.get('connect_timeout', 15), timeout), verify=config_dict.get('verify_cert'),
-                                                                  proxies=config_dict['inward_proxy'])
+        response: requests.Response = _request_with_dns_retry(taskId, expiryTime, method, url, headers=headers, data=encoded_input_data, stream=True,
+                                                             timeout=(config_dict.get('connect_timeout', 15), timeout), verify=config_dict.get('verify_cert'),
+                                                             proxies=config_dict['inward_proxy'])
         http_duration_ms = (time.time() - http_start_time) * 1000
         logger.info("Response: %d", response.status_code)
 

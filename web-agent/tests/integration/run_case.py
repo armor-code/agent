@@ -1,6 +1,6 @@
 """Run one L2 case against worker.process_task (ENG-151792).
 
-Usage: run_case.py <case>   (T0, T3 to T9 with T5b and T8b, T12)
+Usage: run_case.py <case>   (T0, T3 to T9 with T5b and T8b, T12, T14)
 Needs worker.py at /usr/src/app (the agent image, with the file to test mounted over it).
 Prints: statusCode, the first 200 characters of output, elapsed seconds, the target log and RESULT.
 """
@@ -28,6 +28,7 @@ CASES = {
     "T8b": (5, "GET", "/ok", None, 7, True, 500, 0, 4.0, 5.0, 3),       # 2 retries, then the guard stops the third
     "T9": (1, "POST", "/echo", "x" * 1024, 300, True, 200, 1, 2.0, 3.0, 2),
     "T12": (1, "GET", "/ok?size=600000", None, 300, False, 200, 2, 2.0, 3.0, 3),
+    "T14": (0, "GET", "http://rapid7.test:8081/ok", None, 300, True, 500, 0, 0.0, 1.0, 1),  # closed port: refused, no retry
 }
 
 
@@ -43,7 +44,7 @@ def main(case: str) -> int:
     mock_target.start()
     flaky_dns.install(fail_n)
 
-    task = {"taskId": f"{case}-task", "url": BASE + path, "method": method, "input": body, "requestHeaders": {},
+    task = {"taskId": f"{case}-task", "url": path if path.startswith("http") else BASE + path, "method": method, "input": body, "requestHeaders": {},
             "expiryTsMs": round((time.time() + expiry_s) * 1000)}
     started = time.time()
     result = worker.process_task(task)
@@ -59,6 +60,8 @@ def main(case: str) -> int:
           and min_s <= elapsed <= max_s and flaky_dns.lookups == want_lookups)
     if case in ("T0", "T5b", "T8", "T8b"):
         ok = ok and "NameResolutionError" in str(result.get("output"))
+    if case == "T14":
+        ok = ok and "Connection refused" in str(result.get("output")) and "NameResolutionError" not in str(result.get("output"))
     if case == "T9":
         ok = ok and mock_target.REQUEST_LOG[0][3] == 1024
     if case == "T12":
