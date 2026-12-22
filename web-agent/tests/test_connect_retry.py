@@ -152,31 +152,39 @@ def _run(monkeypatch, fake, expiry_in_seconds=300):
     return worker._request_with_connect_retry("task-1", expiry_ms, "GET", "http://rapid7.test/ok", timeout=(15, 10))
 
 
-# T3: one DNS failure, then success after a 1 s wait.
+# T3: one DNS failure, then success after a 2 s wait.
 def test_t3_one_failure_then_success(monkeypatch, sleeps):
     fake = _FakeRequest([_dns_error(monkeypatch)])
     assert _run(monkeypatch, fake) == "response"
     assert fake.calls == 2
-    assert sleeps == [1]
+    assert sleeps == [2]
 
 
-# T4: two failures, then success after 1 s and 3 s.
+# T4: two failures, then success after two 2 s waits.
 def test_t4_two_failures_then_success(monkeypatch, sleeps):
     fake = _FakeRequest([_dns_error(monkeypatch)] * 2)
     assert _run(monkeypatch, fake) == "response"
     assert fake.calls == 3
-    assert sleeps == [1, 3]
+    assert sleeps == [2, 2]
 
 
-# T5: three failures. The last error is raised, so process_task still sets statusCode 500.
-def test_t5_three_failures_raise_last_error(monkeypatch, sleeps):
-    errors = [_dns_error(monkeypatch)] * 3
+# T5: five failures, then the fifth retry succeeds. The total wait is 10 s.
+def test_t5_five_failures_then_success(monkeypatch, sleeps):
+    fake = _FakeRequest([_dns_error(monkeypatch)] * 5)
+    assert _run(monkeypatch, fake) == "response"
+    assert fake.calls == 6
+    assert sleeps == [2] * 5
+
+
+# T5b: six failures. The last error is raised, so process_task still sets statusCode 500.
+def test_t5b_six_failures_raise_last_error(monkeypatch, sleeps):
+    errors = [_dns_error(monkeypatch) for _ in range(6)]
     fake = _FakeRequest(errors)
     with pytest.raises(requests.exceptions.ConnectionError) as caught:
         _run(monkeypatch, fake)
-    assert caught.value is errors[2]
-    assert fake.calls == 3
-    assert sleeps == [1, 3]
+    assert caught.value is errors[5]
+    assert fake.calls == 6
+    assert sleeps == [2] * 5
 
 
 # T6: a read timeout is not retried.
@@ -196,18 +204,33 @@ def test_t7_http_503_passes_through(monkeypatch, sleeps):
     assert sleeps == []
 
 
-# T8: no retry when the task would expire before the next attempt.
+# T8: a retry needs seconds_left above 3 (delay 2 + 1). With 3 s left there is no retry.
 def test_t8_expiry_guard_blocks_retry(monkeypatch, sleeps):
-    fake = _FakeRequest([_dns_error(monkeypatch)] * 5)
+    fake = _FakeRequest([_dns_error(monkeypatch)] * 6)
     with pytest.raises(requests.exceptions.ConnectionError):
-        _run(monkeypatch, fake, expiry_in_seconds=1.5)
+        _run(monkeypatch, fake, expiry_in_seconds=3)
     assert fake.calls == 1
     assert sleeps == []
 
 
-def test_t8_expiry_guard_allows_first_retry_only(monkeypatch, sleeps):
-    fake = _FakeRequest([_dns_error(monkeypatch)] * 5)
-    with pytest.raises(requests.exceptions.ConnectionError):
-        _run(monkeypatch, fake, expiry_in_seconds=3)
-    assert fake.calls == 2
-    assert sleeps == [1]
+# T8b: the guard works over time. The fake clock moves by each sleep.
+# Expiry in 7 s: failure at t=0 (7 s left) and t=2 (5 s left) retry. The failure at t=4 (3 s left) does not.
+def test_t8b_expiry_guard_stops_retry_when_time_runs_out(monkeypatch):
+    errors = [_dns_error(monkeypatch) for _ in range(6)]
+    fake = _FakeRequest(errors)
+    start = time.time()
+    clock = [start]
+    waits = []
+
+    def fake_sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(worker.time, "time", lambda: clock[0])
+    monkeypatch.setattr(worker.gevent, "sleep", fake_sleep)
+    monkeypatch.setattr(worker.requests, "request", fake)
+    with pytest.raises(requests.exceptions.ConnectionError) as caught:
+        worker._request_with_connect_retry("task-1", (start + 7) * 1000, "GET", "http://rapid7.test/ok")
+    assert caught.value is errors[2]
+    assert fake.calls == 3
+    assert waits == [2, 2]

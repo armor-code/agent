@@ -436,8 +436,8 @@ def check_for_logs_fetch(url, task, temp_output_file_zip):
     return False
 
 
-# Retry delays (seconds) for the target call when it fails before any byte reaches the target.
-_CONNECT_RETRY_DELAYS_SECONDS = (1, 3)
+# Retry delays (seconds) for the target call when it fails before any byte reaches the target: 5 retries, fixed 2 s wait.
+_CONNECT_RETRY_DELAYS_SECONDS = (2,) * 5
 
 
 def _is_connect_error(exc: requests.exceptions.RequestException) -> bool:
@@ -450,7 +450,8 @@ def _is_connect_error(exc: requests.exceptions.RequestException) -> bool:
 
 
 def _request_with_connect_retry(task_id: str, expiry_ms: int, method: str, url: str, **kwargs) -> requests.Response:
-    # shortcut: the read timeout in kwargs is not reduced after a retry, so a task can run up to 4s past its expiry; upgrade if that matters.
+    # shortcut: the read timeout in kwargs is not reduced after a retry. Fast failures (DNS) add at most 10s past the old end time;
+    # repeated 15s connect timeouts can add up to about T-1s (T = task timeout, 60s default). Upgrade: pass the remaining time as the read timeout.
     for delay in (*_CONNECT_RETRY_DELAYS_SECONDS, None):
         try:
             return requests.request(method, url, **kwargs)

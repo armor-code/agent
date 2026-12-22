@@ -24,7 +24,7 @@ response: requests.Response = _request_with_connect_retry(taskId, expiryTime, me
                                                           proxies=config_dict['inward_proxy'])
 ```
 
-New helpers: see the diff of this PR. `_CONNECT_RETRY_DELAYS_SECONDS = (1, 3)`.
+New helpers: see the diff of this PR. `_CONNECT_RETRY_DELAYS_SECONDS = (2,) * 5`: 5 retries, a fixed wait of 2 s before each retry (decision D1, per Sir, 2026-12-22). The total extra wait is at most 10 s. There is no exponential backoff.
 
 ## Facts checked in the agent image
 
@@ -46,8 +46,9 @@ A retry is safe for POST. All retried errors happen before the TCP connection ex
 
 | | Before | After |
 |---|---|---|
-| 1 failed lookup | `statusCode` 500 at once | 200 after 1 s |
-| 3 failed lookups | `statusCode` 500 at once | 500 after 4 s, same output text |
+| 1 failed lookup | `statusCode` 500 at once | 200 after 2 s |
+| 5 failed lookups | `statusCode` 500 at once | 200 after 10 s |
+| 6 failed lookups | `statusCode` 500 at once | 500 after 10 s, same output text |
 | Read timeout | 500 | 500, no retry |
 | Target returns 503 | 503 passed on | 503 passed on |
 
@@ -55,8 +56,8 @@ A retry is safe for POST. All retried errors happen before the TCP connection ex
 
 | Risk | Effect | Control |
 |---|---|---|
-| Retry sleeps while the task is near expiry | Task result arrives late | Guard: no retry when `seconds_left <= delay + 1` |
-| Read timeout is not reduced after a retry | Task can run up to 4 s past expiry | Known limit, written in the code (decision D6) |
+| Retry sleeps while the task is near expiry | Task result arrives late | Guard: no retry when `seconds_left <= delay + 1`. With delay 2, a retry needs `seconds_left` above 3. |
+| Read timeout is not reduced after a retry (decision D6) | Fast failures (DNS): at most 10 s past the old end time. Connect timeouts (15 s each): up to about T - 1 s more, where T is the task timeout (60 s by default). | Known limit, written in the code. Sir decides whether to pass the remaining time as the read timeout. |
 | The target gets a duplicate request | Duplicate side effect on POST | Not possible: the error happens before the connection exists |
-| Longer task time on a dead target | Each task waits up to 4 s more | Only on connect errors. The wait is at most 4 s for each task |
+| Longer task time on a dead target | Each task waits up to 10 s in sleeps, plus the time of each failed attempt | Only on connect errors. The guard stops the retry near the expiry. |
 | `exc.args[0].reason` shape changes in a future urllib3 | Retry stops working, old behaviour returns | Unit tests T1 and T2 use real exceptions and fail on a shape change |

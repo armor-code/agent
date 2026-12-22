@@ -5,7 +5,7 @@
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORKER_FILE="${WORKER_FILE:-$HERE/../../app/worker.py}"
 IMAGE="${IMAGE:-armorcode/armorcode-web-agent:latest}"
-CASES="${*:-T0 T3 T4 T5 T6 T7 T8 T9 T12}"
+CASES="${*:-T3 T4 T5 T5b T6 T7 T8 T8b T9 T12}"
 for case in $CASES; do
   echo "=== $case"
   docker run --rm --platform linux/amd64 \
