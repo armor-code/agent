@@ -1,0 +1,212 @@
+"""L1 unit tests for the connect-error retry in worker.py (ENG-151792).
+
+Run: pytest web-agent/tests/test_connect_retry.py
+Needs: requests, urllib3>=2.8, gevent, pytest.
+The exceptions are real: they come from requests and urllib3, not from hand-made fakes.
+"""
+import logging
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+import requests
+import urllib3
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+import worker  # noqa: E402  (monkey patches the standard library, so it is imported first)
+
+worker.logger = logging.getLogger("test_connect_retry")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/slow":
+            time.sleep(2)
+        elif self.path == "/abort":
+            self.connection.close()
+            return
+        elif self.path == "/err503":
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def target():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+def _capture(call) -> requests.exceptions.RequestException:
+    with pytest.raises(requests.exceptions.RequestException) as caught:
+        call()
+    return caught.value
+
+
+def _dns_error(monkeypatch) -> requests.exceptions.RequestException:
+    def fail(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_NONAME, "Name does not resolve")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
+    return _capture(lambda: requests.get("http://rapid7.test:8080/", timeout=(2, 2)))
+
+
+def _refused_error() -> requests.exceptions.RequestException:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    return _capture(lambda: requests.get(f"http://127.0.0.1:{port}/", timeout=(2, 2)))
+
+
+def _connect_timeout_error(monkeypatch) -> requests.exceptions.RequestException:
+    def timed_out(self):
+        raise urllib3.exceptions.ConnectTimeoutError(self, "Connection timed out")
+
+    monkeypatch.setattr(urllib3.connection.HTTPConnection, "_new_conn", timed_out)
+    return _capture(lambda: requests.get("http://127.0.0.1:1/", timeout=(2, 2)))
+
+
+# T1: errors that happen before any byte reaches the target are connect errors.
+def test_t1_dns_error_is_connect_error(monkeypatch):
+    exc = _dns_error(monkeypatch)
+    assert isinstance(exc.args[0].reason, urllib3.exceptions.NameResolutionError)
+    assert worker._is_connect_error(exc)
+
+
+def test_t1_refused_is_connect_error():
+    assert worker._is_connect_error(_refused_error())
+
+
+def test_t1_connect_timeout_is_connect_error(monkeypatch):
+    exc = _connect_timeout_error(monkeypatch)
+    assert isinstance(exc, requests.exceptions.ConnectTimeout)
+    assert worker._is_connect_error(exc)
+
+
+# T2: errors that can happen after the target got the request are not connect errors.
+def test_t2_read_timeout_is_not_connect_error(target):
+    exc = _capture(lambda: requests.get(f"{target}/slow", timeout=(2, 0.3)))
+    assert isinstance(exc, requests.exceptions.ReadTimeout)
+    assert not worker._is_connect_error(exc)
+
+
+def test_t2_connection_aborted_is_not_connect_error(target):
+    exc = _capture(lambda: requests.get(f"{target}/abort", timeout=(2, 2)))
+    assert not worker._is_connect_error(exc)
+
+
+def test_t2_chunked_encoding_error_is_not_connect_error():
+    assert not worker._is_connect_error(requests.exceptions.ChunkedEncodingError("bad chunk"))
+
+
+def test_t2_ssl_error_is_not_connect_error(target):
+    exc = _capture(lambda: requests.get(target.replace("http", "https"), timeout=(2, 2)))
+    assert isinstance(exc, requests.exceptions.SSLError)
+    assert not worker._is_connect_error(exc)
+
+
+def test_t2_proxy_error_is_not_connect_error():
+    exc = _capture(lambda: requests.get("http://rapid7.test/", timeout=(2, 2), proxies={"http": "http://127.0.0.1:1"}))
+    assert isinstance(exc, requests.exceptions.ProxyError)
+    assert not worker._is_connect_error(exc)
+
+
+# Retry loop. requests.request is replaced by a fake that fails a set number of times.
+class _FakeRequest:
+    def __init__(self, errors, result="response"):
+        self.errors = list(errors)
+        self.result = result
+        self.calls = 0
+
+    def __call__(self, method, url, **kwargs):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return self.result
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(worker.gevent, "sleep", recorded.append)
+    return recorded
+
+
+def _run(monkeypatch, fake, expiry_in_seconds=300):
+    monkeypatch.setattr(worker.requests, "request", fake)
+    expiry_ms = (time.time() + expiry_in_seconds) * 1000
+    return worker._request_with_connect_retry("task-1", expiry_ms, "GET", "http://rapid7.test/ok", timeout=(15, 10))
+
+
+# T3: one DNS failure, then success after a 1 s wait.
+def test_t3_one_failure_then_success(monkeypatch, sleeps):
+    fake = _FakeRequest([_dns_error(monkeypatch)])
+    assert _run(monkeypatch, fake) == "response"
+    assert fake.calls == 2
+    assert sleeps == [1]
+
+
+# T4: two failures, then success after 1 s and 3 s.
+def test_t4_two_failures_then_success(monkeypatch, sleeps):
+    fake = _FakeRequest([_dns_error(monkeypatch)] * 2)
+    assert _run(monkeypatch, fake) == "response"
+    assert fake.calls == 3
+    assert sleeps == [1, 3]
+
+
+# T5: three failures. The last error is raised, so process_task still sets statusCode 500.
+def test_t5_three_failures_raise_last_error(monkeypatch, sleeps):
+    errors = [_dns_error(monkeypatch)] * 3
+    fake = _FakeRequest(errors)
+    with pytest.raises(requests.exceptions.ConnectionError) as caught:
+        _run(monkeypatch, fake)
+    assert caught.value is errors[2]
+    assert fake.calls == 3
+    assert sleeps == [1, 3]
+
+
+# T6: a read timeout is not retried.
+def test_t6_read_timeout_is_not_retried(monkeypatch, sleeps):
+    fake = _FakeRequest([requests.exceptions.ReadTimeout("read timed out")])
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        _run(monkeypatch, fake)
+    assert fake.calls == 1
+    assert sleeps == []
+
+
+# T7: an HTTP error status is a response, not an exception. It is returned at once.
+def test_t7_http_503_passes_through(monkeypatch, sleeps):
+    fake = _FakeRequest([], result="response-503")
+    assert _run(monkeypatch, fake) == "response-503"
+    assert fake.calls == 1
+    assert sleeps == []
+
+
+# T8: no retry when the task would expire before the next attempt.
+def test_t8_expiry_guard_blocks_retry(monkeypatch, sleeps):
+    fake = _FakeRequest([_dns_error(monkeypatch)] * 5)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        _run(monkeypatch, fake, expiry_in_seconds=1.5)
+    assert fake.calls == 1
+    assert sleeps == []
+
+
+def test_t8_expiry_guard_allows_first_retry_only(monkeypatch, sleeps):
+    fake = _FakeRequest([_dns_error(monkeypatch)] * 5)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        _run(monkeypatch, fake, expiry_in_seconds=3)
+    assert fake.calls == 2
+    assert sleeps == [1]

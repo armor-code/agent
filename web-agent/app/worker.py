@@ -31,6 +31,7 @@ from urllib.parse import urlparse, urlunparse
 
 import random
 import requests
+import urllib3
 from gevent.pool import Pool
 
 _IPV4_CACHE_TTL_SECONDS: int = 3600  # 1 hour
@@ -435,6 +436,32 @@ def check_for_logs_fetch(url, task, temp_output_file_zip):
     return False
 
 
+# Retry delays (seconds) for the target call when it fails before any byte reaches the target.
+_CONNECT_RETRY_DELAYS_SECONDS = (1, 3)
+
+
+def _is_connect_error(exc: requests.exceptions.RequestException) -> bool:
+    """True when the request failed before any byte reached the target (DNS, refused or unreachable, connect timeout)."""
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    reason = getattr(exc.args[0], "reason", None) if exc.args else None
+    # urllib3 2.x: NameResolutionError is a subclass of NewConnectionError, so one check covers DNS and refused.
+    return isinstance(reason, urllib3.exceptions.NewConnectionError)
+
+
+def _request_with_connect_retry(task_id: str, expiry_ms: int, method: str, url: str, **kwargs) -> requests.Response:
+    # shortcut: the read timeout in kwargs is not reduced after a retry, so a task can run up to 4s past its expiry; upgrade if that matters.
+    for delay in (*_CONNECT_RETRY_DELAYS_SECONDS, None):
+        try:
+            return requests.request(method, url, **kwargs)
+        except requests.exceptions.RequestException as exc:
+            seconds_left = expiry_ms / 1000 - time.time()
+            if delay is None or not _is_connect_error(exc) or seconds_left <= delay + 1:
+                raise
+            logger.warning("Connect error for task %s, retry in %ss: %s", task_id, delay, exc)
+            gevent.sleep(delay)
+
+
 def process_task(task: Dict[str, Any]) -> Dict[str, Any]:
     url: str = task.get('url')
     input_data: Any = task.get('input')
@@ -488,9 +515,9 @@ def process_task(task: Dict[str, Any]) -> Dict[str, Any]:
 
 
         http_start_time = time.time()
-        response: requests.Response = requests.request(method, url, headers=headers, data=encoded_input_data, stream=True,
-                                                       timeout=(config_dict.get('connect_timeout', 15), timeout), verify=config_dict.get('verify_cert'),
-                                                       proxies=config_dict['inward_proxy'])
+        response: requests.Response = _request_with_connect_retry(taskId, expiryTime, method, url, headers=headers, data=encoded_input_data, stream=True,
+                                                                  timeout=(config_dict.get('connect_timeout', 15), timeout), verify=config_dict.get('verify_cert'),
+                                                                  proxies=config_dict['inward_proxy'])
         http_duration_ms = (time.time() - http_start_time) * 1000
         logger.info("Response: %d", response.status_code)
 
