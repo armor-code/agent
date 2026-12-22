@@ -4,20 +4,21 @@ Run: pytest web-agent/tests/test_connect_retry.py
 Needs: requests, urllib3>=2.8, gevent, pytest.
 The exceptions are real: they come from requests and urllib3, not from hand-made fakes.
 """
-import logging
-import socket
 import sys
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import pytest
-import requests
-import urllib3
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-import worker  # noqa: E402  (monkey patches the standard library, so it is imported first)
+import worker  # noqa: E402  (it monkey patches ssl and socket, so it must be imported before requests and urllib3)
+
+import logging  # noqa: E402
+import socket  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+import pytest  # noqa: E402
+import requests  # noqa: E402
+import urllib3  # noqa: E402
 
 worker.logger = logging.getLogger("test_connect_retry")
 
